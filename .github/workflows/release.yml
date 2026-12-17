@@ -54,6 +54,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # ureq + scraper pull a sizeable dep tree; cache cargo between runs.
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
       - name: Read and validate mozhi.toml
         id: meta
         run: |
@@ -143,7 +147,8 @@ jobs:
             echo "::error::source files leaked into the binary-only install"; exit 1
           fi
           # Smoke test: the module must load and its export must be callable.
-          printf 'import crolly\necho(crolly.add(20, 22))\n' > "$RUNNER_TEMP/smoke.mz"
+          # Network-free smoke test: the module must load and an export must run.
+          printf 'import crolly\necho(crolly.normalize_url("HTTP://Example.COM:80/a/../b#f"))\n' > "$RUNNER_TEMP/smoke.mz"
           (cd "$RUNNER_TEMP" && "$MZ" smoke.mz)
           rm -f "$PWD/pkg.json"
 

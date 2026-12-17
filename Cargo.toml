@@ -1,8 +1,8 @@
 [package]
 name = "crolly"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "crolly — an MZX native module in Rust"
+description = "crolly — a search-engine + web-crawler MZX native module in Rust"
 license = "Apache-2.0"
 
 [lib]
@@ -10,4 +10,7 @@ name = "crolly"
 crate-type = ["cdylib"]
 
 [dependencies]
-# No dependencies required for a minimal MZX module.
+# ureq's "tls" feature is rustls (pure-Rust TLS + bundled webpki-roots), so the
+# built .mzx has NO system-OpenSSL dependency and stays portable.
+ureq = { version = "2", features = ["tls"] }
+scraper = "0.23"

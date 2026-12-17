@@ -1,7 +1,7 @@
 [package]
 name = "crolly"
-version = "0.1.0"
-description = "crolly — an MZX native module in Rust"
+version = "0.2.0"
+description = "crolly — a search-engine + web-crawler MZX native module in Rust"
 type = "library"
 
 [build]
@@ -12,7 +12,15 @@ module = "crolly"          # import-facing name (no hyphens)
 abi = "1"
 
 [mzx.exports]
-add = 2
+normalize_url = 1
+extract_links = 2
+fetch = 1
+crawl = 2
+search_docs = 2
+new_index = 0
+index_add = 5
+index_search = 2
+free_index = 1
 
 [release]
 enabled = true           # required once [mzx.exports] is declared
