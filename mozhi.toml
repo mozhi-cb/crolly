@@ -1,0 +1,28 @@
+[package]
+name = "crolly"
+version = "0.1.0"
+description = "crolly — an MZX native module in Rust"
+type = "library"
+
+[build]
+language = "rust"
+
+[mzx]
+module = "crolly"          # import-facing name (no hyphens)
+abi = "1"
+
+[mzx.exports]
+add = 2
+
+[release]
+enabled = true           # required once [mzx.exports] is declared
+format = "mzx"
+artifact = "crolly.mzx"
+install = "binary-only"
+exclude_source = true
+
+# Per-platform artifacts (3.15.1+): 'mz install' picks the entry for this machine.
+# Update the filenames to match your release workflow outputs.
+[release.platforms]
+linux-x86_64 = "crolly-linux-x86_64.mzx"
+linux-aarch64 = "crolly-linux-aarch64.mzx"

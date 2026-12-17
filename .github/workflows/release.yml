@@ -1,0 +1,221 @@
+# crolly MZX release pipeline — self-contained.
+#
+# Builds the Rust MZX native module into a .mzx container, validates and
+# smoke-tests it against the Mozhi runtime, then publishes a GitHub Release
+# with ONE artifact per platform (linux-x86_64 AND linux-aarch64), its
+# SHA-256 sidecar and a merged release manifest. Publishing happens only
+# when every step passes on BOTH legs.
+#
+# The pipeline is deliberately self-contained: the Mozhi runtime repo is
+# private, so this workflow cannot call its reusable mzx-release.yml nor
+# check out its sources. Instead it
+#   - uses the VENDORED release tools (tools/mzx_release_tools.py),
+#   - compiles the Rust cdylib with cargo,
+#   - downloads the prebuilt Mozhi interpreter for each leg's native
+#     architecture from the PUBLIC crossberry-in/mozhi-doc releases
+#     (checksum-verified) for packaging, validation and smoke tests.
+#
+# Trigger: push a version tag (v1.0.0, v1.1.0, ...) matching the version
+# in mozhi.toml, or run manually via workflow_dispatch (dispatch runs
+# validate/build/test only — no release is published).
+#
+# Permissions: least privilege — the build jobs only read; only the
+# release job writes contents (the release).
+
+name: crolly MZX release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and validate MZX module (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - name: Check out the package repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Read and validate mozhi.toml
+        id: meta
+        run: |
+          set -euo pipefail
+          PKG_DIR="$(pwd)"
+          python3 tools/mzx_release_tools.py validate-meta \
+            "$PKG_DIR/mozhi.toml" "${{ github.ref }}" \
+            --env-file "$RUNNER_TEMP/build-meta.env"
+          source "$RUNNER_TEMP/build-meta.env"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "version=$version"  >> "$GITHUB_OUTPUT"
+          echo "name=$name"        >> "$GITHUB_OUTPUT"
+
+      - name: Download the interpreter for this leg's architecture
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m | sed 's/^amd64$/x86_64/')"
+          case "$ARCH" in
+            x86_64)  ASSET="mozhi-interpreter-linux-x86_64" ;;
+            aarch64) ASSET="mozhi-interpreter-linux-arm64"  ;;
+            *) echo "::error::unsupported runner architecture $ARCH"; exit 1 ;;
+          esac
+          BASE="https://github.com/crossberry-in/mozhi-doc/releases/latest/download"
+          curl -fsSL --retry 3 -o mozhi-bin "$BASE/$ASSET"
+          chmod +x mozhi-bin
+          curl -fsSL --retry 3 -o checksums-sha256.txt "$BASE/checksums-sha256.txt"
+          EXPECTED="$(grep "  $ASSET\$" checksums-sha256.txt | cut -d' ' -f1)"
+          ACTUAL="$(sha256sum mozhi-bin | cut -d' ' -f1)"
+          [ -n "$EXPECTED" ] || { echo "::error::$ASSET missing from checksums"; exit 1; }
+          [ "$EXPECTED" = "$ACTUAL" ] \
+            || { echo "::error::interpreter checksum mismatch"; exit 1; }
+          echo "interpreter checksum verified ($ACTUAL)"
+          ./mozhi-bin --version
+
+      # Compile the Rust cdylib and stage it as build/<name>.so, which is the
+      # artifact `mz pkg build` wraps. The lib*.so glob tracks the [lib] name
+      # in Cargo.toml (a single cdylib is produced).
+      - name: Compile the module into build/<name>.so
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build-meta.env"
+          cargo build --release
+          mkdir -p build
+          cp target/release/lib*.so "build/$name.so"
+          test -f "build/$name.so"
+
+      - name: Resolve the platform triple and artifact name
+        id: plat
+        run: |
+          set -euo pipefail
+          TRIPLE="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed 's/^amd64$/x86_64/')"
+          ART="$(python3 tools/mzx_release_tools.py platform-artifact mozhi.toml "$TRIPLE")"
+          if [ -z "$ART" ]; then
+            ART="$(sed -n 's/^artifact=//p' "$RUNNER_TEMP/build-meta.env")"
+          fi
+          echo "platform $TRIPLE -> artifact '$ART'"
+          echo "triple=$TRIPLE"   >> "$GITHUB_OUTPUT"
+          echo "artifact=$ART"    >> "$GITHUB_ENV"
+          echo "artifact=$ART"    >> "$RUNNER_TEMP/build-meta.env"
+
+      - name: Package the MZX library container
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build-meta.env"
+          ./mozhi-bin pkg build --format mzx "$PWD"
+          test -f "build/$artifact"
+
+      - name: Validate the container (integrity, ABI, identity — no execution)
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build-meta.env"
+          ./mozhi-bin pkg verify "build/$artifact"
+          ./mozhi-bin pkg inspect "build/$artifact"
+
+      - name: Install binary-only and smoke-test the module
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build-meta.env"
+          MZ="$(pwd)/mozhi-bin"
+          export MOZHI_PACKAGES="$RUNNER_TEMP/pkgs"
+          export MOZHI_HOME="$RUNNER_TEMP/mozhi-home"
+          mkdir -p "$MOZHI_PACKAGES"
+          "$MZ" i "$PWD" --root "$MOZHI_PACKAGES"
+          test -f "$MOZHI_PACKAGES/$name/$artifact"
+          if find "$MOZHI_PACKAGES/$name" \( -name '*.c' -o -name '*.h' \
+              -o -name '*.rs' -o -name '*.go' -o -name '*.mz' \) | grep -q .; then
+            echo "::error::source files leaked into the binary-only install"; exit 1
+          fi
+          # Smoke test: the module must load and its export must be callable.
+          printf 'import crolly\necho(crolly.add(20, 22))\n' > "$RUNNER_TEMP/smoke.mz"
+          (cd "$RUNNER_TEMP" && "$MZ" smoke.mz)
+          rm -f "$PWD/pkg.json"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build-meta.env"
+          cd build
+          sha256sum "$artifact" > "$artifact.sha256"
+
+      # Per-platform fragment; the release job merges them into
+      # release-manifest.json ({"platforms": {...}}).
+      - name: Write the release manifest fragment
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build-meta.env"
+          ART="build/$artifact"
+          SHA="$(cut -d' ' -f1 "$ART.sha256")"
+          ABI="$(sed -n 's/^abi *= *"\([0-9]*\)".*/\1/p' mozhi.toml | head -1)"
+          ABI="${ABI:-1}"
+          python3 tools/mzx_release_tools.py release-manifest \
+            "$name" "$version" "$artifact" "$SHA" \
+            "${{ steps.plat.outputs.triple }}" --abi "$ABI" \
+            > "build/release-manifest.${{ steps.plat.outputs.triple }}.json"
+          cat "build/release-manifest.${{ steps.plat.outputs.triple }}.json"
+
+      - name: Upload build outputs (per-platform bundle)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mzx-release-${{ steps.plat.outputs.triple }}
+          path: |
+            build/${{ env.artifact }}
+            build/${{ env.artifact }}.sha256
+            build/release-manifest.${{ steps.plat.outputs.triple }}.json
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: success() && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the package repository (vendored merge tool)
+        uses: actions/checkout@v4
+
+      - name: Download all platform bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mzx-release-*
+          path: dist
+
+      - name: Merge the release manifest (fails on colliding filenames)
+        run: |
+          set -euo pipefail
+          FRAGS="$(find dist -name 'release-manifest.*.json' | sort)"
+          echo "fragments:"; echo "$FRAGS"
+          # shellcheck disable=SC2086
+          python3 tools/mzx_release_tools.py \
+            merge-release-manifest dist/release-manifest.json $FRAGS
+
+      - name: Publish the release with the .mzx artifacts and metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -la dist dist/*
+          ASSETS="$(find dist -type f \( -name '*.mzx' -o -name '*.mzx.sha256' -o -name 'release-manifest.json' \) | sort)"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "MZX module release $TAG" \
+              --generate-notes --verify-tag
+          gh release upload "$TAG" $ASSETS --clobber
